@@ -218,3 +218,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project data and generated output
+data/*
+!data/.gitkeep
+cache/
+results/
+results_phase4/
