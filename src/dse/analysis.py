@@ -27,6 +27,9 @@ LABELS = {
     "sun:dcgp": "Sun DCGP (correlated + deep)",
     "sun:dcgp-ted": "DCGP + TED init",
     "sun:dcgp-drop": "DCGP, failed runs dropped",
+    "hm:hm2": "HyperMapper 2.0 (with feasibility classifier)",
+    "hm:hm1": "HyperMapper 1.0 (no feasibility classifier)",
+    "random@x8": "Random search, 8x budget",
 }
 
 # Validated categorical palette (light), assigned in fixed order within each figure.
@@ -55,8 +58,11 @@ def budgets(space: str) -> dict[str, int]:
 
 
 def at_budget(df: pd.DataFrame, space: str, k: int) -> pd.DataFrame:
-    """Metric of every (method, seed) after exactly k evaluations (or its last point if shorter)."""
-    d = df[(df.space == space) & (df.evals <= k)]
+    """Metric of every (method, seed) after exactly k evaluations. Runs with a smaller budget than k
+    (e.g. the 48-run Sun-protocol baseline) are left out."""
+    d = df[df.space == space]
+    long_enough = d.groupby(["method", "seed"]).evals.transform("max") >= k
+    d = d[long_enough & (d.evals <= k)]
     return d.sort_values("evals").groupby(["method", "seed"]).tail(1)
 
 
@@ -166,3 +172,200 @@ def runtime_table(df: pd.DataFrame) -> pd.DataFrame:
     t = d.groupby(["space", "method"]).seconds.median().unstack("space") / 60.0
     t.index = [LABELS.get(m, m) for m in t.index]
     return t.round(1)
+
+
+# ---------------------------------------------------------------------------------------------
+# Liu & Carloni paper protocol on small DB4HLS spaces (their Tables 3-5)
+
+PAPER_SPACES = {442: "aes_expandEncKey", 444: "stencil2d (small)", 384: "init_radix_sort",
+                447: "take_difference_backprop"}
+PAPER_VARIANTS = ["state-of-the-art", "basic", "basic-ST", "extreme", "extreme-RT"]
+PAPER_BUDGETS = list(range(20, 130, 10))
+
+
+@lru_cache(maxsize=None)
+def paper_protocol_runs() -> pd.DataFrame:
+    """ADRS of every paper-protocol run at budgets 20..120 (only budgets > m, as in the paper)."""
+    rows = []
+    for cs, label in PAPER_SPACES.items():
+        sp = load_space(cs)
+        ev = SpaceEvaluator(sp.Y, sp.feasible)
+        root = TRACES / sp.name
+        for v in PAPER_VARIANTS:
+            for mdir in sorted(root.glob(f"lc__{v}@m*")):
+                m = int(mdir.name.split("@m")[1])
+                for tf in sorted(mdir.glob("seed*.npz")):
+                    h = np.load(tf)["history"]
+                    bs = [b for b in PAPER_BUDGETS if b > m and b <= len(h)]
+                    for r in ev.curve(sp.Y[h], sp.feasible[h], bs):
+                        rows.append({"space": label, "n": sp.n, "variant": v, "m": m,
+                                     "trial": int(tf.stem[4:]), "budget": r["evals"], "adrs": r["adrs"]})
+                    # HLS runs needed to recover the exact Pareto set (Table 3), capped at 120
+                    full = ev.curve(sp.Y[h], sp.feasible[h], list(range(m + 1, len(h) + 1)))
+                    hit = next((r["evals"] for r in full if r["adrs"] <= 1e-9), np.nan)
+                    rows.append({"space": label, "n": sp.n, "variant": v, "m": m, "trial": int(tf.stem[4:]),
+                                 "budget": -1, "adrs": hit})
+    return pd.DataFrame(rows)
+
+
+def paper_table3(df=None) -> pd.DataFrame:
+    """Mean HLS runs to find the exact Pareto set (share of trials that found it within 120)."""
+    df = paper_protocol_runs() if df is None else df
+    d = df[df.budget == -1]
+    g = d.groupby(["space", "variant", "m"]).adrs
+    t = pd.DataFrame({"mean runs": g.mean().round(0), "found": g.apply(lambda s: s.notna().mean())})
+    t["cell"] = [f"{r['mean runs']:.0f} ({r['found']:.0%})" if r["found"] > 0 else "> 120"
+                 for _, r in t.iterrows()]
+    return t["cell"].unstack("m")
+
+
+def paper_best_per_budget(variants, df=None) -> pd.DataFrame:
+    """Their Tables 4/5: for every budget, the method (and m) with the lowest mean ADRS."""
+    df = paper_protocol_runs() if df is None else df
+    d = df[(df.budget > 0) & df.variant.isin(variants)]
+    mean = d.groupby(["space", "budget", "variant", "m"]).adrs.mean().reset_index()
+    best = mean.loc[mean.groupby(["space", "budget"]).adrs.idxmin()]
+    best["cell"] = [f"{r.variant} m={r.m}: {r.adrs:.2f}" for r in best.itertuples()]
+    return best.pivot(index="space", columns="budget", values="cell")
+
+
+def paper_mean_adrs(df=None, m=None) -> pd.DataFrame:
+    """Mean ADRS per space x variant x budget (best m per cell if m is None, as in the paper)."""
+    df = paper_protocol_runs() if df is None else df
+    d = df[df.budget > 0]
+    mean = d.groupby(["space", "variant", "m", "budget"]).adrs.mean().reset_index()
+    if m is not None:
+        out = mean[mean.m == m]
+    else:
+        out = mean.groupby(["space", "variant", "budget"]).adrs.min().reset_index()
+    return out.pivot_table(index=["space", "variant"], columns="budget", values="adrs").round(2)
+
+
+# ---------------------------------------------------------------------------------------------
+# Sun et al. paper protocol: 8 random initial samples + 40 BO steps = 48 evaluations, mean ADRS over
+# runs normalised to a one-shot regression baseline (their ANN; here the Phase 1 S+R model with a
+# 48-run budget: 24 random training samples + 24 predicted-Pareto syntheses).
+
+SUN_BASELINE = "phase1:S+R@b48"
+SUN_METHODS = [SUN_BASELINE, "random", "sun:gp-indep", "sun:cgp", "sun:dgp-indep", "sun:dcgp",
+               "sun:dcgp-ted", "sun:dcgp-drop"]
+LABELS.update({SUN_BASELINE: "Phase 1 one-shot, 48-run budget", "lc:basic-allfront": "L&C basic, paper's front rule"})
+
+
+@lru_cache(maxsize=None)
+def sun_protocol_runs(k: int = 48) -> pd.DataFrame:
+    rows = []
+    for cs, name in PHASE1_SPACES.items():
+        sp = load_space(cs)
+        ev = SpaceEvaluator(sp.Y, sp.feasible)
+        for m in SUN_METHODS:
+            for tf in sorted((TRACES / name / m.replace(":", "__")).glob("seed*.npz")):
+                h = np.load(tf)["history"]
+                for kk in (18, 28, 38, k):  # 10, 20, 30, 40 BO steps
+                    rows.append({"space": name, "method": m, "seed": int(tf.stem[4:]), "evals": kk,
+                                 "adrs": ev.score(sp.Y[h[:kk]])["adrs"]})
+    return pd.DataFrame(rows)
+
+
+def sun_table1(df=None, k: int = 48) -> pd.DataFrame:
+    """Analogue of their Table 1: mean ADRS and its std, both normalised to the one-shot baseline."""
+    df = sun_protocol_runs(k) if df is None else df
+    d = df[df.evals == k]
+    g = d.groupby(["space", "method"]).adrs
+    t = pd.DataFrame({"seeds": g.size(), "mean ADRS": g.mean(), "median ADRS": g.median(), "std": g.std(ddof=0)})
+    base = t.xs(SUN_BASELINE, level="method")
+    t["normalised ADRS"] = t["mean ADRS"] / base["mean ADRS"].reindex(t.index.get_level_values(0)).to_numpy()
+    t["normalised std"] = t["std"] / base["std"].reindex(t.index.get_level_values(0)).to_numpy()
+    t = t.reset_index()
+    t["method"] = pd.Categorical(t["method"], SUN_METHODS, ordered=True)
+    t = t.sort_values(["space", "method"])
+    t["method"] = t["method"].map(lambda m: LABELS.get(m, m))
+    return t.set_index(["space", "method"]).drop(columns="std").round(2)
+
+
+def sun_tests(df=None, k: int = 48) -> pd.DataFrame:
+    df = sun_protocol_runs(k) if df is None else df
+    d = df[df.evals == k]
+    pairs = [("sun:cgp", SUN_BASELINE, "CGP beats one-shot regression"),
+             ("sun:dcgp", SUN_BASELINE, "DCGP beats one-shot regression"),
+             ("sun:dcgp", "sun:cgp", "DCGP beats CGP"),
+             ("sun:cgp", "sun:gp-indep", "correlated beats independent (plain kernel)"),
+             ("sun:dcgp", "sun:dgp-indep", "correlated beats independent (deep kernel)"),
+             ("sun:gp-indep", SUN_BASELINE, "independent GP (FPL18 stand-in) beats one-shot")]
+    rows = []
+    for space in PHASE1_SPACES.values():
+        for a, b, claim in pairs:
+            va = d[(d.space == space) & (d.method == a)].adrs.to_numpy()
+            vb = d[(d.space == space) & (d.method == b)].adrs.to_numpy()
+            p = mannwhitneyu(va, vb, alternative="less").pvalue if len(va) >= 3 and len(vb) >= 3 else np.nan
+            rows.append({"space": space, "claim": claim, "mean A": va.mean(), "mean B": vb.mean(),
+                         "median A": np.median(va), "median B": np.median(vb), "p (A better)": p,
+                         "n": f"{len(va)}/{len(vb)}"})
+    return pd.DataFrame(rows).round(3)
+
+
+def sun_convergence(df=None) -> pd.DataFrame:
+    """Mean ADRS after 10/20/30/40 BO steps (the paper reports convergence after about 30)."""
+    df = sun_protocol_runs() if df is None else df
+    d = df[df.method.isin(["sun:cgp", "sun:dcgp"])]
+    t = d.groupby(["space", "method", "evals"]).adrs.mean().unstack("evals").round(2)
+    t.columns = [f"{c - 8} steps" for c in t.columns]
+    return t
+
+
+# ---------------------------------------------------------------------------------------------
+# HyperMapper 2.0 (Nardi et al., MASCOTS'19) on the Phase 1 spaces, 2% budget
+# ---------------------------------------------------------------------------------------------
+
+HM_METHODS = ["hm:hm2", "hm:hm1", "random", "phase1:S+R", "lc:basic-ST"]
+
+
+def _final(df, space, method, k):
+    d = df[(df.space == space) & (df.method == method) & (df.evals == k)]
+    return d.adrs.to_numpy()
+
+
+def hm_table(df) -> pd.DataFrame:
+    """Median ADRS at the 2% budget and the paper's two claims as one-sided Mann-Whitney tests."""
+    rows = []
+    for space in PHASE1_SPACES.values():
+        k = budgets(space)["2%"]
+        v = {m: _final(df, space, m, k) for m in HM_METHODS}
+        rows.append({"space": space, "budget": k,
+                     **{LABELS[m]: np.median(v[m]) for m in HM_METHODS},
+                     "p: HM2 beats random": mannwhitneyu(v["hm:hm2"], v["random"], alternative="less").pvalue,
+                     "p: HM2 beats HM1": mannwhitneyu(v["hm:hm2"], v["hm:hm1"], alternative="less").pvalue})
+    return pd.DataFrame(rows).set_index("space").round(3)
+
+
+def hm_sample_efficiency(df) -> pd.DataFrame:
+    """How many random-search evaluations reach HyperMapper 2.0's median ADRS at the 2% budget
+    (the paper reports 1.5x to 8x fewer samples than random search)."""
+    rows = []
+    for space in PHASE1_SPACES.values():
+        k = budgets(space)["2%"]
+        target = np.median(_final(df, space, "hm:hm2", k))
+        med = df[(df.space == space) & (df.method == "random@x8")].groupby("evals").adrs.median()
+        hit = med[med <= target]
+        n = int(hit.index.min()) if len(hit) else np.nan
+        rows.append({"space": space, "HM2 evaluations": k, "HM2 median ADRS": target,
+                     "random evaluations to match": n, "ratio": n / k if len(hit) else np.nan})
+    return pd.DataFrame(rows).set_index("space").round(2)
+
+
+def hm_failed_runs(warmup_frac: float = 2 / 3) -> pd.DataFrame:
+    """Share of synthesised configurations that failed, overall and in the active-learning phase."""
+    rows = []
+    for cs, space in PHASE1_SPACES.items():
+        sp = load_space(cs)
+        k = budgets(space)["2%"]
+        w = int(round(warmup_frac * k))
+        for m in ["hm:hm2", "hm:hm1", "random"]:
+            tot, al = [], []
+            for tf in sorted((TRACES / space / m.replace(":", "__")).glob("seed*.npz")):
+                h = np.load(tf)["history"][:k]
+                tot.append(100 * (~sp.feasible[h]).mean())
+                al.append(100 * (~sp.feasible[h[w:]]).mean())
+            rows.append({"space": space, "method": LABELS[m], "failed, whole run (%)": np.mean(tot),
+                         "failed, active-learning phase (%)": np.mean(al) if m != "random" else np.nan})
+    return pd.DataFrame(rows).set_index(["space", "method"]).round(1)

@@ -23,9 +23,17 @@ successful runs only (failed runs still cost budget). ``infeasible="penalty"`` i
 Sun et al.'s 10x-worst-case rule; on stencil2d that rule hides the low-latency region, which
 borders the failing configurations.
 
-On DB4HLS the spaces have 12k-22k points, so sequential TED over the whole space needs a
-22k x 22k kernel matrix; ``basic-ST`` therefore uses randomised TED for its initial set. This is
-what the paper itself proposes for large spaces (Sec. 5.4).
+TED: ``basic-ST`` uses exact sequential TED (Algorithm 2) when the space has at most
+``seq_ted_max`` points. The Phase 1 spaces have 12k-22k points (a 22k x 22k kernel matrix), so
+there ``basic-ST`` falls back to randomised TED, which is what the paper proposes for large spaces
+(Sec. 5.4). ``extreme-RT`` always uses randomised TED.
+
+Predicted Pareto set (``front``): Algorithm 1 line 12 predicts every knob setting in K, including
+the ones already synthesised, and extracts the predicted Pareto set from that. ``front="all"``
+does exactly this and synthesises an unsynthesised member of it; when every member is already
+synthesised (the paper's convergence point) it moves to the next predicted Pareto layer so the
+budget can still be spent. ``front="unevaluated"`` (the original implementation used for the main
+grid) extracts the front from the unsynthesised settings only.
 """
 
 from __future__ import annotations
@@ -39,7 +47,7 @@ from sklearn.gaussian_process.kernels import ConstantKernel, Matern, WhiteKernel
 
 from .metrics import pareto_mask
 from .oracle import Oracle, penalised_targets
-from .ted import randomized_ted
+from .ted import median_sigma, randomized_ted, sequential_ted
 
 VARIANTS = {
     "state-of-the-art": dict(model="gpr", init="random", selection="exhaustive"),
@@ -70,6 +78,8 @@ class LiuCarloniDSE:
     ted_sigma: float | None = None
     infeasible: str = "drop"  # "drop": train on successful runs only; "penalty": Sun et al.'s 10x rule
     n_jobs: int = 1
+    front: str = "unevaluated"  # "all": predicted Pareto set over the whole space (Algorithm 1)
+    seq_ted_max: int = 5000     # use exact sequential TED for basic-ST up to this space size
 
     @property
     def cfg(self) -> dict:
@@ -95,7 +105,10 @@ class LiuCarloniDSE:
         n0 = min(self.n_init, budget)
 
         # ---- training stage ----
-        if self.cfg["init"] == "ted":
+        if self.cfg["init"] == "ted" and self.cfg["selection"] == "exhaustive" and len(X) <= self.seq_ted_max:
+            sigma = self.ted_sigma if self.ted_sigma is not None else median_sigma(X, rng)
+            init = sequential_ted(X, n0, sigma)
+        elif self.cfg["init"] == "ted":
             init = randomized_ted(X, n0, rng, sigma=self.ted_sigma, n_rted=self.n_rted)
         else:
             init = rng.choice(len(X), size=n0, replace=False)
@@ -130,11 +143,15 @@ class LiuCarloniDSE:
                 oracle.evaluate(np.asarray(picks))
                 continue
 
-            mu, sd = self._predict(models, X[cand])
-            front = cand[pareto_mask(mu)]
+            if self.front == "all":
+                front, unc = self._front_all(models, X, cand, T)
+            else:
+                mu, sd = self._predict(models, X[cand])
+                fm = pareto_mask(mu)
+                front = cand[fm]
+                unc = None if sd is None else (sd / (T.std(axis=0) + 1e-12)).max(axis=1)[fm]
             if self.cfg["model"] == "gpr":
                 # largest predictive uncertainty across (normalised) objectives
-                unc = (sd / (T.std(axis=0) + 1e-12)).max(axis=1)[pareto_mask(mu)]
                 order = front[np.argsort(-unc)]
             else:
                 order = rng.permutation(front)
@@ -143,3 +160,19 @@ class LiuCarloniDSE:
                 rest = np.setdiff1d(cand, picks)
                 picks = np.concatenate([picks, rng.choice(rest, size=q - len(picks), replace=False)])
             oracle.evaluate(picks)
+
+    def _front_all(self, models, X, cand, T):
+        """Predicted Pareto set over all of K; return its unsynthesised members (peeling layers if needed)."""
+        mu, sd = self._predict(models, X)
+        unevaluated = np.zeros(len(X), dtype=bool)
+        unevaluated[cand] = True
+        alive = np.arange(len(X))
+        while len(alive):
+            fm = pareto_mask(mu[alive])
+            layer = alive[fm]
+            new = layer[unevaluated[layer]]
+            if len(new):
+                unc = None if sd is None else (sd[new] / (T.std(axis=0) + 1e-12)).max(axis=1)
+                return new, unc
+            alive = alive[~fm]
+        return cand[:0], None

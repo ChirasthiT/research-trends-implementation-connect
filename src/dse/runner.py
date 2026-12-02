@@ -31,19 +31,28 @@ TRACES = RESULTS / "traces"
 
 
 def make_strategy(method: str):
-    """Method names: ``random``, ``phase1:<B|S|S+R>``, ``lc:<variant>[-penalty]``, ``sun:<variant>``."""
-    if method == "random":
+    """Method names: ``random``, ``phase1:<B|S|S+R>``, ``lc:<variant>[-penalty]``, ``sun:<variant>``, ``hm:<hm1|hm2>``."""
+    if method.split("@")[0] == "random":  # "random@x8" only labels a longer-budget run
         from .baselines import RandomSearch
         return RandomSearch()
     family, _, variant = method.partition(":")
-    if family == "phase1":  # e.g. phase1:S+R
+    if family == "phase1":  # e.g. phase1:S+R; "@b48" only labels a run made with a different budget
         from .phase1_baseline import Phase1OneShot
-        return Phase1OneShot(variant)
+        return Phase1OneShot(variant.split("@")[0])
     if family == "lc":
         from .liu_carloni import LiuCarloniDSE
-        if variant.endswith("-penalty"):
-            return LiuCarloniDSE(variant[: -len("-penalty")], infeasible="penalty")
-        return LiuCarloniDSE(variant)
+        kw = {}
+        if "@m" in variant:  # initial-set size, e.g. lc:basic-ST@m30 (paper-protocol runs)
+            variant, m = variant.split("@m")
+            kw["n_init"] = int(m)
+        for suffix, opt in (("-allfront", {"front": "all"}), ("-penalty", {"infeasible": "penalty"})):
+            if variant.endswith(suffix):
+                variant = variant[: -len(suffix)]
+                kw.update(opt)
+        return LiuCarloniDSE(variant, **kw)
+    if family == "hm":
+        from .hypermapper import HyperMapper
+        return HyperMapper.from_variant(variant)
     if family == "sun":
         from .sun_dcgp import SunDCGP
         return SunDCGP.from_variant(variant)
