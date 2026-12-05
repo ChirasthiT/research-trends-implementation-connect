@@ -314,15 +314,66 @@ def sun_convergence(df=None) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------------------------
-# HyperMapper 2.0 (Nardi et al., MASCOTS'19) on the Phase 1 spaces, 2% budget
+# HyperMapper 2.0 (Nardi et al., MASCOTS'19) on the Phase 1 spaces at 1%, 2% and 4% budgets
 # ---------------------------------------------------------------------------------------------
 
-HM_METHODS = ["hm:hm2", "hm:hm1", "random", "phase1:S+R", "lc:basic-ST"]
+HM_BUDGETS = {"1%": 0.01, "2%": 0.02, "4%": 0.04}
+HM_SUFFIX = {"1%": "@1pct", "2%": "", "4%": "@4pct"}
+HM_ROLES = {"HyperMapper 2.0": "hm:hm2", "HyperMapper 1.0": "hm:hm1",
+            "Random search": "random", "Phase 1 one-shot (S+R)": "phase1:S+R"}
+HM_RANDOM_LONG = {"1%": "random@x8", "2%": "random@x8", "4%": "random@x8-4pct"}
+HM_METHODS = ["hm:hm2", "hm:hm1", "random", "phase1:S+R", "lc:basic-ST"]  # 2% comparison in the main notebook
+for _b, _sfx in HM_SUFFIX.items():
+    for _label, _m in HM_ROLES.items():
+        LABELS.setdefault(_m + _sfx, f"{_label}, {_b} budget" if _sfx else _label)
+
+
+def hm_budget(space: str, b: str) -> int:
+    return int(round(HM_BUDGETS[b] * _space_size(space)))
 
 
 def _final(df, space, method, k):
     d = df[(df.space == space) & (df.method == method) & (df.evals == k)]
     return d.adrs.to_numpy()
+
+
+def hm_summary(df, metric: str = "adrs") -> pd.DataFrame:
+    """Phase 1-style summary: distribution over seeds of the final ADRS, per space, budget and method."""
+    rows = []
+    for space in PHASE1_SPACES.values():
+        for b in HM_BUDGETS:
+            k = hm_budget(space, b)
+            for label, m in HM_ROLES.items():
+                d = df[(df.space == space) & (df.method == m + HM_SUFFIX[b]) & (df.evals == k)][metric].to_numpy()
+                if len(d) == 0:
+                    continue
+                rows.append({"space": space, "budget": b, "evaluations": k, "method": label,
+                             "median": np.median(d), "mean": d.mean(), "std": d.std(ddof=0),
+                             "q1": np.percentile(d, 25), "q3": np.percentile(d, 75), "max": d.max(), "seeds": len(d)})
+    return pd.DataFrame(rows).set_index(["space", "budget", "method"]).round(2)
+
+
+def hm_head_to_head(df) -> pd.DataFrame:
+    """Median final ADRS, methods side by side (like Phase 1's head-to-head table)."""
+    t = hm_summary(df)["median"].unstack("method")
+    return t[list(HM_ROLES)]
+
+
+def hm_tests(df) -> pd.DataFrame:
+    """One-sided Mann-Whitney tests over seeds for the paper's claims, at every budget."""
+    pairs = [("HyperMapper 2.0", "Random search", "C1  HM2 beats random search"),
+             ("HyperMapper 2.0", "HyperMapper 1.0", "C2  feasibility classifier helps (HM2 beats HM1)"),
+             ("HyperMapper 2.0", "Phase 1 one-shot (S+R)", "HM2 beats the Phase 1 model")]
+    rows = []
+    for space in PHASE1_SPACES.values():
+        for b in HM_BUDGETS:
+            k = hm_budget(space, b)
+            for a, c, claim in pairs:
+                va = _final(df, space, HM_ROLES[a] + HM_SUFFIX[b], k)
+                vc = _final(df, space, HM_ROLES[c] + HM_SUFFIX[b], k)
+                rows.append({"claim": claim, "space": space, "budget": b, "median A": np.median(va),
+                             "median B": np.median(vc), "p (A better)": mannwhitneyu(va, vc, alternative="less").pvalue})
+    return pd.DataFrame(rows).set_index(["claim", "space", "budget"]).sort_index().round(3)
 
 
 def hm_table(df) -> pd.DataFrame:
@@ -338,34 +389,64 @@ def hm_table(df) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("space").round(3)
 
 
-def hm_sample_efficiency(df) -> pd.DataFrame:
-    """How many random-search evaluations reach HyperMapper 2.0's median ADRS at the 2% budget
+def hm_sample_efficiency(df, budgets_=("2%",)) -> pd.DataFrame:
+    """How many random-search evaluations reach HyperMapper 2.0's median ADRS
     (the paper reports 1.5x to 8x fewer samples than random search)."""
     rows = []
     for space in PHASE1_SPACES.values():
-        k = budgets(space)["2%"]
-        target = np.median(_final(df, space, "hm:hm2", k))
-        med = df[(df.space == space) & (df.method == "random@x8")].groupby("evals").adrs.median()
-        hit = med[med <= target]
-        n = int(hit.index.min()) if len(hit) else np.nan
-        rows.append({"space": space, "HM2 evaluations": k, "HM2 median ADRS": target,
-                     "random evaluations to match": n, "ratio": n / k if len(hit) else np.nan})
-    return pd.DataFrame(rows).set_index("space").round(2)
+        for b in budgets_:
+            k = hm_budget(space, b)
+            target = np.median(_final(df, space, "hm:hm2" + HM_SUFFIX[b], k))
+            med = df[(df.space == space) & (df.method == HM_RANDOM_LONG[b])].groupby("evals").adrs.median()
+            hit = med[med <= target]
+            n = int(hit.index.min()) if len(hit) else np.nan
+            rows.append({"space": space, "budget": b, "HM2 evaluations": k, "HM2 median ADRS": target,
+                         "random evaluations to match": n if len(hit) else f"> {int(med.index.max())}",
+                         "ratio": n / k if len(hit) else np.nan})
+    out = pd.DataFrame(rows).set_index(["space", "budget"] if len(budgets_) > 1 else "space")
+    return out.drop(columns="budget", errors="ignore").round(2)
 
 
-def hm_failed_runs(warmup_frac: float = 2 / 3) -> pd.DataFrame:
+def hm_failed_runs(budgets_=("2%",), warmup_frac: float = 2 / 3) -> pd.DataFrame:
     """Share of synthesised configurations that failed, overall and in the active-learning phase."""
     rows = []
     for cs, space in PHASE1_SPACES.items():
         sp = load_space(cs)
-        k = budgets(space)["2%"]
-        w = int(round(warmup_frac * k))
-        for m in ["hm:hm2", "hm:hm1", "random"]:
-            tot, al = [], []
-            for tf in sorted((TRACES / space / m.replace(":", "__")).glob("seed*.npz")):
-                h = np.load(tf)["history"][:k]
-                tot.append(100 * (~sp.feasible[h]).mean())
-                al.append(100 * (~sp.feasible[h[w:]]).mean())
-            rows.append({"space": space, "method": LABELS[m], "failed, whole run (%)": np.mean(tot),
-                         "failed, active-learning phase (%)": np.mean(al) if m != "random" else np.nan})
-    return pd.DataFrame(rows).set_index(["space", "method"]).round(1)
+        for b in budgets_:
+            k = hm_budget(space, b)
+            w = int(round(warmup_frac * k))
+            for label in ["HyperMapper 2.0", "HyperMapper 1.0", "Random search"]:
+                m = HM_ROLES[label] + HM_SUFFIX[b]
+                tot, al = [], []
+                for tf in sorted((TRACES / space / m.replace(":", "__")).glob("seed*.npz")):
+                    h = np.load(tf)["history"][:k]
+                    tot.append(100 * (~sp.feasible[h]).mean())
+                    al.append(100 * (~sp.feasible[h[w:]]).mean())
+                rows.append({"space": space, "budget": b, "method": LABELS.get(m, m) if len(budgets_) == 1 else label,
+                             "failed, whole run (%)": np.mean(tot),
+                             "failed, active-learning phase (%)": np.mean(al) if label != "Random search" else np.nan})
+    idx = ["space", "budget", "method"] if len(budgets_) > 1 else ["space", "method"]
+    return pd.DataFrame(rows).set_index(idx).drop(columns="budget", errors="ignore").round(1)
+
+
+def hm_all_methods() -> list[str]:
+    """Every run the HyperMapper notebook uses."""
+    ms = [m + HM_SUFFIX[b] for b in HM_BUDGETS for m in HM_ROLES.values()]
+    return ms + sorted(set(HM_RANDOM_LONG.values()))
+
+
+def hm_run_all(workers: int = 24) -> None:
+    """Run (or resume) every HyperMapper-notebook experiment; finished runs are skipped. About 5 minutes on 24 cores."""
+    from .runner import run_grid
+    spaces = list(PHASE1_SPACES)
+    for b, frac in HM_BUDGETS.items():
+        run_grid(spaces, [m + HM_SUFFIX[b] for m in HM_ROLES.values()], 10, frac, 0, workers)
+    run_grid(spaces, ["random@x8"], 10, 0.16, 0, workers)
+    run_grid(spaces, ["random@x8-4pct"], 10, 0.32, 0, workers)
+
+
+def hm_curves(refresh: bool = False) -> pd.DataFrame:
+    path = RESULTS / "hypermapper_curves.csv"
+    if refresh or not path.exists():
+        return summarise(methods=set(hm_all_methods()), out="hypermapper_curves.csv")
+    return pd.read_csv(path)

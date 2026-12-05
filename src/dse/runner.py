@@ -52,7 +52,7 @@ def make_strategy(method: str):
         return LiuCarloniDSE(variant, **kw)
     if family == "hm":
         from .hypermapper import HyperMapper
-        return HyperMapper.from_variant(variant)
+        return HyperMapper.from_variant(variant.split("@")[0])  # "@1pct" only labels the budget
     if family == "sun":
         from .sun_dcgp import SunDCGP
         return SunDCGP.from_variant(variant)
@@ -94,15 +94,23 @@ def run_grid(spaces, methods, seeds, budget_frac, budget_min, workers, db=str(DE
     print(f"{len(tasks)} runs on {workers} workers", flush=True)
     with ProcessPoolExecutor(max_workers=workers) as ex:
         futs = [ex.submit(_run_one, *t) for t in tasks]
+        skipped = 0
         for f in as_completed(futs):
             try:
-                print(f.result(), flush=True)
+                msg = f.result()
+                if msg.startswith("skip"):
+                    skipped += 1
+                else:
+                    print(msg, flush=True)
             except Exception as e:  # keep the grid going; report failures
                 print(f"FAILED: {e!r}", flush=True)
+    if skipped:
+        print(f"{skipped} runs already done (skipped)", flush=True)
 
 
-def summarise(checkpoints_frac=(0.005, 0.01, 0.02, 0.04), fixed=(50, 100, 200)) -> pd.DataFrame:
-    """Metric curves for every stored trace -> results/phase_2/curves.csv."""
+def summarise(checkpoints_frac=(0.005, 0.01, 0.02, 0.04), fixed=(50, 100, 200), methods=None,
+              out: str = "curves.csv") -> pd.DataFrame:
+    """Metric curves for every stored trace (or only ``methods``) -> results/phase_2/<out>."""
     rows = []
     for cs, name in PHASE1_SPACES.items():
         if not (TRACES / name).exists():
@@ -113,6 +121,8 @@ def summarise(checkpoints_frac=(0.005, 0.01, 0.02, 0.04), fixed=(50, 100, 200)) 
         dense = list(range(5, 10_000, 5))
         for mdir in sorted((TRACES / name).iterdir()):
             method = mdir.name.replace("__", ":")
+            if methods is not None and method not in methods:
+                continue
             for tf in sorted(mdir.glob("seed*.npz")):
                 z = np.load(tf)
                 h = z["history"]
@@ -122,7 +132,7 @@ def summarise(checkpoints_frac=(0.005, 0.01, 0.02, 0.04), fixed=(50, 100, 200)) 
                                  "seconds": float(z["seconds"]), "checkpoint": r["evals"] in cps, **r})
     df = pd.DataFrame(rows)
     RESULTS.mkdir(parents=True, exist_ok=True)
-    df.to_csv(RESULTS / "curves.csv", index=False)
+    df.to_csv(RESULTS / out, index=False)
     return df
 
 
