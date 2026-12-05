@@ -1,0 +1,2 @@
+epoch,train_batch_sum_rmse,val_sum_rmse,seconds
+1,1.8423709061147804,1.6069207109978363,722.3851054689999

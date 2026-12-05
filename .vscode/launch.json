@@ -1,0 +1,95 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Evaluate the included GNN",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/run.py",
+      "args": [
+        "evaluate",
+        "--run-dir",
+        "runs/full"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Continue the full regression run",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/run.py",
+      "args": [
+        "resume",
+        "--run-dir",
+        "runs/full",
+        "--epochs",
+        "30"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Train a fresh full regression run",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/run.py",
+      "args": [
+        "train",
+        "--run-dir",
+        "runs/my_full",
+        "--epochs",
+        "30"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Train the validity classifier",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/run.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": [
+        "train",
+        "--task",
+        "class",
+        "--run-dir",
+        "runs/class",
+        "--epochs",
+        "30"
+      ]
+    },
+    {
+      "name": "Continue the validity classifier",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/run.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": [
+        "resume",
+        "--run-dir",
+        "runs/class",
+        "--epochs",
+        "30"
+      ]
+    },
+    {
+      "name": "Classifier then regressor pipeline",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/run.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": [
+        "pipeline",
+        "--class-run-dir",
+        "runs/class",
+        "--run-dir",
+        "runs/full"
+      ]
+    }
+  ]
+}

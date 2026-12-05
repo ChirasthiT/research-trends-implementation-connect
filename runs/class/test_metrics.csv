@@ -1,0 +1,16 @@
+metric,class,value
+n,all,23004
+accuracy,all,0.9234046252825595
+error_rate,all,0.07659537471744045
+balanced_accuracy,all,0.9346321032302516
+roc_auc,all,0.9820027650758935
+majority_class_accuracy,all,0.8094679186228482
+precision,invalid,0.7286686442156691
+recall,invalid,0.9527720739219713
+f1,invalid,0.8257860391536485
+support,invalid,4383
+precision,valid,0.9880159786950732
+recall,valid,0.9164921325385318
+f1,valid,0.9509110157686521
+support,valid,18621
+macro_f1,all,0.8883485274611502

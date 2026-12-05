@@ -1,0 +1,2 @@
+Regression model: .\.venv\Scripts\python.exe run.py train --task regression --epochs 30 --run-dir runs/reg_new
+Classification model: .\.venv\Scripts\python.exe run.py train --task class --class-weights balanced --epochs 30 --run-dir runs/class_new
