@@ -20,7 +20,12 @@ import ast
 import random
 from math import ceil
 
+from db4hls_prompts import build_system_prompt
+from evaluator import BudgetExhausted
 from mpm_prompts import HUMAN_NO_FITNESS, HUMAN_WITH_FITNESS, SYSTEM_PROMPTS
+
+PROMPT_VERSIONS = ("original", "db4hls")
+TEMPERATURE_POLICIES = ("cooldown", "fixed")
 
 NUM_TOP_DESIGNS = 10  # [OFFICIAL dse.py: Explorer.__init__] self.num_top_designs = 10
 
@@ -29,8 +34,12 @@ NUM_TOP_DESIGNS = 10  # [OFFICIAL dse.py: Explorer.__init__] self.num_top_design
 # [OFFICIAL prompt.py: llm_process] choose the system prompt and user template by mode
 # ---------------------------------------------------------------------------
 def llm_process(llm, fitness, current_population, pragmas_possible_value, result_number,
-                mode, temperature, seed=0):
-    system = SYSTEM_PROMPTS[mode]
+                mode, temperature, seed=0, prompt_version="original"):
+    if prompt_version == "original":
+        system = SYSTEM_PROMPTS[mode]                      # verbatim official prompt (mpm_prompts.py)
+    else:                                                  # [ADAPTED] DB4HLS prompt (db4hls_prompts.py)
+        system = build_system_prompt(mode, pragmas_possible_value)
+    # the user message is the official template in both versions
     template = HUMAN_NO_FITNESS if mode in ("few-shot", "CoT") else HUMAN_WITH_FITNESS
     # [CHANGED] LangChain's from_template(...).format -> plain str.format (same text)
     user = template.format(current_population=current_population, fitness=fitness,
@@ -43,13 +52,19 @@ def llm_process(llm, fitness, current_population, pragmas_possible_value, result
 # [OFFICIAL prompt.py: PromptExplorer.res_to_config] read <start>{...}<end> lines
 # ---------------------------------------------------------------------------
 def res_to_config(res):
-    res = res.split('\n')
+    # [FIX] gpt-oss sometimes closes a design with "</end>" instead of "<end>" (63 of 1556 designs in
+    # the saved Groq replies). The official parser drops those lines, so a correct design was thrown
+    # away. The slash is accepted as the same end marker; nothing else about the format is relaxed.
+    res = res.replace('</end>', '<end>').split('\n')
     res = [i for i in res if i.find('<start>') != -1 and i.find('<end>') != -1]
     configs, unreadable = [], 0
     for i in res:
         try:
             text = ('{' + i.split('{')[1]).split('}')[0] + '}'
-            configs.append(ast.literal_eval(text))   # [CHANGED] eval() -> safe literal_eval()
+            config = ast.literal_eval(text)          # [CHANGED] eval() -> safe literal_eval()
+            if not isinstance(config, dict):         # [FIX] "{1, 2}" parses to a set: not a configuration
+                raise ValueError("not a dictionary")
+            configs.append(config)
         except Exception:
             unreadable += 1                          # [NEW] count instead of crashing
     return configs, unreadable
@@ -72,14 +87,30 @@ def pareto_ranks(points):
     return [ranks[i] for i in range(len(points))]
 
 
+def spread(indices, k):
+    """[NEW] k items evenly spaced along a list sorted by latency, keeping both ends
+    (the fastest design and the slowest, smallest one)."""
+    if len(indices) <= k:
+        return indices
+    if k == 1:
+        return indices[:1]
+    return [indices[round(i * (len(indices) - 1) / (k - 1))] for i in range(k)]
+
+
 class TopDesigns:
     """[OFFICIAL dse.py: Explorer.update_best] keeps the best NUM_TOP_DESIGNS designs and
     returns True when a new design enters them.
     [CHANGED] The official code ranks by one 'quality' number (max of 1/log2-speedup and
     1/area-score, tuned to its predictor's scaling). Here designs are ranked by Pareto
-    dominance on the two real objectives the paper optimizes: latency and LUTs."""
+    dominance on the two real objectives the paper optimizes: latency and LUTs.
 
-    def __init__(self):
+    memory="fastest": within one Pareto rank, the lowest-latency designs are kept (default).
+    memory="spread":  [NEW, our modification] when a rank has more designs than there are free
+                      places, they are picked evenly along it, so small designs stay visible."""
+
+    def __init__(self, memory="fastest"):
+        assert memory in ("fastest", "spread")
+        self.memory = memory
         self.valid = []    # (row, latency, LUT) of every valid evaluated design
         self.best = []     # rows of the current top designs
 
@@ -90,7 +121,16 @@ class TopDesigns:
         ranks = pareto_ranks([(lat, lut) for _, lat, lut in self.valid])
         order = sorted(range(len(self.valid)), key=lambda i: (ranks[i], self.valid[i][1]))
         before = set(self.best)
-        self.best = [self.valid[i][0] for i in order[:NUM_TOP_DESIGNS]]
+        if self.memory == "spread":
+            chosen = []
+            for rank in sorted(set(ranks)):
+                tier = [i for i in order if ranks[i] == rank]
+                chosen += spread(tier, NUM_TOP_DESIGNS - len(chosen))
+                if len(chosen) == NUM_TOP_DESIGNS:
+                    break
+        else:
+            chosen = order[:NUM_TOP_DESIGNS]
+        self.best = [self.valid[i][0] for i in chosen]
         return row in self.best and row not in before
 
 
@@ -108,69 +148,93 @@ def result_number_for(ds_size):
 # ---------------------------------------------------------------------------
 # [OFFICIAL prompt.py: PromptExplorer.run] the search loop
 # ---------------------------------------------------------------------------
-def run_llm4dse(ds, llm, budget=100, mode="best", seed=0, temperature_schedule=True,
-                fixed_temperature=1.0):
+def run_llm4dse(space, llm, budget=100, mode="best", seed=0, temperature_policy="cooldown",
+                fixed_temperature=1.0, memory="fastest", prompt_version="original"):
+    """The LLM4DSE loop. `space` is a BudgetedSpace: it is the only way to read QoR, and it
+    refuses to hand out more than `budget` different designs.
+
+    temperature_policy:
+      "cooldown" [default, unchanged from the first reproduction] the temperature falls from 1.0
+                 by 0.1 whenever no new top-10 design appeared for ceil(0.1*budget) evaluations.
+                 This is the policy of the official LMEAExplorer (dse.py), which we apply to the
+                 four prompt modes.
+      "fixed"    [OFFICIAL PromptExplorer] one constant temperature (FLAGS.temperature in the
+                 official code; its value is not in the repository, so `fixed_temperature`).
+    """
+    assert temperature_policy in TEMPERATURE_POLICIES and prompt_version in PROMPT_VERSIONS
     rng = random.Random(seed)
-    result_number = result_number_for(len(ds.table))
-    pragmas_possible_value = ds.pragmas_possible_value
-    top = TopDesigns()
-    order = []                  # [NEW] rows in evaluation order (for the ADRS curve)
-    current_population = []     # every design the LLM has generated so far (official)
+    result_number = result_number_for(space.space_size)
+    pragmas_possible_value = space.pragmas_possible_value
+    top = TopDesigns(memory)
+    current_population = []     # every valid-format design the LLM has generated so far (official)
     stats = dict(llm_calls=0, proposed=0, unreadable=0, not_allowed=0, duplicates=0,
-                 evaluated_from_llm=0, fallback=0)
+                 evaluated_from_llm=0, fallback=0, infeasible_evaluated=0)
 
     # [OFFICIAL dse.py: LMEAExplorer.run] temperature cool-down
     tu, osst_val, osst = 1.0, 0, ceil(0.1 * budget)
     empty_rounds = 0
 
-    while len(order) < budget:  # [CHANGED] stop at a fixed budget (official: % of the space or 1 h)
-        # population and fitness shown to the LLM (official)
-        best_population = [ds.config_of(r) for r in top.best]
-        fitness = [{k: v for k, v in ds.evaluate(r).items() if k != "valid"} for r in top.best]
-        # official: `if mode == 'few-shot' and 'CoT':` is always just `mode == 'few-shot'`,
-        # so only few-shot shows current_population; CoT / OPRO / best show the top designs.
-        shown = current_population if mode == "few-shot" else best_population
-        temperature = tu if temperature_schedule else fixed_temperature
-        res = llm_process(llm, fitness, shown, pragmas_possible_value, result_number,
-                          mode, temperature, seed=seed * 1000 + stats["llm_calls"])
-        stats["llm_calls"] += 1
-        configs, unreadable = res_to_config(res)
-        stats["proposed"] += len(configs) + unreadable
-        stats["unreadable"] += unreadable
+    try:
+        while space.n_evaluated < budget:  # [CHANGED] stop at a fixed budget (official: % of the space or 1 h)
+            # population and fitness shown to the LLM (official). Both come from `top.best`, so
+            # fitness[i] always belongs to best_population[i]. These designs were already
+            # evaluated, so reading them again from the cache costs no budget.
+            best_population = [space.config_of(r) for r in top.best]
+            fitness = [{k: v for k, v in space.evaluate(r).items() if k != "valid"} for r in top.best]
+            assert len(best_population) == len(fitness)
+            # official: `if mode == 'few-shot' and 'CoT':` is always just `mode == 'few-shot'`,
+            # so only few-shot shows current_population; CoT / OPRO / best show the top designs.
+            # We follow the code LITERALLY (documented in CHANGES.md).
+            shown = current_population if mode == "few-shot" else best_population
+            temperature = tu if temperature_policy == "cooldown" else fixed_temperature
+            res = llm_process(llm, fitness, shown, pragmas_possible_value, result_number,
+                              mode, temperature, seed=seed * 1000 + stats["llm_calls"],
+                              prompt_version=prompt_version)
+            stats["llm_calls"] += 1
+            configs, unreadable = res_to_config(res)
+            stats["proposed"] += len(configs) + unreadable
+            stats["unreadable"] += unreadable
 
-        new_rows = []
-        for cfg in configs:
-            row, problem = ds.row_of(cfg)
-            if row is None:
-                stats["not_allowed"] += 1          # [NEW] invalid pragma or value: rejected
-                continue
-            current_population.append(ds.config_of(row))
-            if row in order or row in new_rows:
-                stats["duplicates"] += 1           # [CHANGED] already evaluated: not re-run
-                continue
-            new_rows.append(row)
+            new_rows = []
+            for cfg in configs:
+                row, problem = space.row_of(cfg)
+                if row is None:
+                    stats["not_allowed"] += 1          # [NEW] invalid pragma or value: rejected, costs nothing
+                    continue
+                current_population.append(space.config_of(row))
+                if space.has_evaluated(row) or row in new_rows:
+                    stats["duplicates"] += 1           # [CHANGED] already evaluated: not re-run, no budget
+                    continue
+                new_rows.append(row)
 
-        if not new_rows:                           # [NEW] avoid looping forever
-            empty_rounds += 1
-            if empty_rounds < 3:
-                continue
-            while len(new_rows) < result_number:
-                r = ds.random_row(rng)
-                if r not in order and r not in new_rows:
-                    new_rows.append(r)
-            stats["fallback"] += len(new_rows)
-        else:
-            stats["evaluated_from_llm"] += min(len(new_rows), budget - len(order))
-        empty_rounds = 0
-
-        for row in new_rows[:budget - len(order)]:
-            result = ds.evaluate(row)              # [CHANGED] DB4HLS lookup instead of MPM
-            order.append(row)
-            if top.update(row, result):            # official update_best + cool-down counter
-                osst_val = 0
+            if not new_rows:                           # [NEW] avoid looping forever
+                empty_rounds += 1
+                if empty_rounds < 3:
+                    continue
+                while len(new_rows) < result_number:
+                    r = space.random_unevaluated_row(rng)
+                    if r is None:
+                        break
+                    if r not in new_rows:
+                        new_rows.append(r)
+                if not new_rows:
+                    break                              # the whole space was evaluated
+                stats["fallback"] += len(new_rows)
             else:
-                osst_val += 1
-            if osst_val >= osst and tu >= 0.1:
-                tu = round(tu - 0.1, 2)
-                osst_val = 0
-    return order, stats
+                stats["evaluated_from_llm"] += min(len(new_rows), budget - space.n_evaluated)
+            empty_rounds = 0
+
+            for row in new_rows[:budget - space.n_evaluated]:
+                result = space.evaluate(row)           # [CHANGED] DB4HLS lookup instead of MPM
+                if not result["valid"]:
+                    stats["infeasible_evaluated"] += 1
+                if top.update(row, result):            # official update_best + cool-down counter
+                    osst_val = 0
+                else:
+                    osst_val += 1
+                if osst_val >= osst and tu >= 0.1:
+                    tu = round(tu - 0.1, 2)
+                    osst_val = 0
+    except BudgetExhausted:
+        pass
+    return list(space.order), stats
