@@ -3,10 +3,11 @@
 A trace is the ordered list of synthesised configuration indices, so every metric at every
 budget can be recomputed later without re-running searches.
 
+The baselines (random search, Phase 1 one-shot model) run from here in parallel; HyperMapper 2.0
+is defined in the notebook and run with ``run_strategy``.
+
 Usage:
-    python -m dse.runner --spaces 331 1 365 --methods random lc:basic lc:basic-ST \
-        --seeds 10 --budget-frac 0.02 --workers 24
-    python -m dse.runner --summarise
+    python -m dse.runner --spaces 1 365 331 --methods random phase1:S+R --seeds 10 --budget-frac 0.02
 """
 
 from __future__ import annotations
@@ -31,31 +32,14 @@ TRACES = RESULTS / "traces"
 
 
 def make_strategy(method: str):
-    """Method names: ``random``, ``phase1:<B|S|S+R>``, ``lc:<variant>[-penalty]``, ``sun:<variant>``, ``hm:<hm1|hm2>``."""
-    if method.split("@")[0] == "random":  # "random@x8" only labels a longer-budget run
+    """Method names: ``random`` and ``phase1:S+R``. A suffix such as ``@1pct`` only labels the budget."""
+    family, _, variant = method.partition(":")
+    if family.split("@")[0] == "random":
         from .baselines import RandomSearch
         return RandomSearch()
-    family, _, variant = method.partition(":")
-    if family == "phase1":  # e.g. phase1:S+R; "@b48" only labels a run made with a different budget
+    if family == "phase1":
         from .phase1_baseline import Phase1OneShot
         return Phase1OneShot(variant.split("@")[0])
-    if family == "lc":
-        from .liu_carloni import LiuCarloniDSE
-        kw = {}
-        if "@m" in variant:  # initial-set size, e.g. lc:basic-ST@m30 (paper-protocol runs)
-            variant, m = variant.split("@m")
-            kw["n_init"] = int(m)
-        for suffix, opt in (("-allfront", {"front": "all"}), ("-penalty", {"infeasible": "penalty"})):
-            if variant.endswith(suffix):
-                variant = variant[: -len(suffix)]
-                kw.update(opt)
-        return LiuCarloniDSE(variant, **kw)
-    if family == "hm":
-        from .hypermapper import HyperMapper
-        return HyperMapper.from_variant(variant.split("@")[0])  # "@1pct" only labels the budget
-    if family == "sun":
-        from .sun_dcgp import SunDCGP
-        return SunDCGP.from_variant(variant)
     raise ValueError(f"unknown method {method}")
 
 
@@ -65,11 +49,6 @@ def trace_path(space: str, method: str, seed: int) -> Path:
 
 def _run_one(cs_id: int, method: str, seed: int, budget: int, db: str) -> str:
     os.environ.setdefault("OMP_NUM_THREADS", "1")
-    try:
-        import torch
-        torch.set_num_threads(1)
-    except ImportError:
-        pass
     warnings.filterwarnings("ignore")
     space = load_space(cs_id, db)
     out = trace_path(space.name, method, seed)
@@ -81,6 +60,21 @@ def _run_one(cs_id: int, method: str, seed: int, budget: int, db: str) -> str:
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out, history=np.asarray(oracle.history), seconds=time.time() - t0, budget=budget)
     return f"done {out.relative_to(RESULTS)} ({time.time() - t0:.0f}s)"
+
+
+def run_strategy(strategy, cs_id: int, method: str, seed: int, budget: int, db: str = str(DEFAULT_DB)) -> bool:
+    """Run one search with an already-built strategy object (e.g. a class defined in a notebook) in this
+    process and store its trace. Returns False if the trace already exists."""
+    space = load_space(cs_id, db)
+    out = trace_path(space.name, method, seed)
+    if out.exists():
+        return False
+    oracle = Oracle(space)
+    t0 = time.time()
+    strategy.run(oracle, budget, seed)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out, history=np.asarray(oracle.history), seconds=time.time() - t0, budget=budget)
+    return True
 
 
 def run_grid(spaces, methods, seeds, budget_frac, budget_min, workers, db=str(DEFAULT_DB)):
@@ -109,7 +103,7 @@ def run_grid(spaces, methods, seeds, budget_frac, budget_min, workers, db=str(DE
 
 
 def summarise(checkpoints_frac=(0.005, 0.01, 0.02, 0.04), fixed=(50, 100, 200), methods=None,
-              out: str = "curves.csv") -> pd.DataFrame:
+              out: str = "hypermapper_curves.csv") -> pd.DataFrame:
     """Metric curves for every stored trace (or only ``methods``) -> results/phase_2/<out>."""
     rows = []
     for cs, name in PHASE1_SPACES.items():

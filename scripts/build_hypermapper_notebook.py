@@ -7,12 +7,15 @@ md = lambda s: C.append(nbf.v4.new_markdown_cell(s.strip()))
 code = lambda s: C.append(nbf.v4.new_code_cell(s.strip()))
 
 md(r"""
-# Phase 2: Replicating HyperMapper 2.0 (Nardi et al., MASCOTS 2019) on DB4HLS
+# Phase 2: Active learning and Bayesian optimisation for HLS design space exploration
+## Replicating HyperMapper 2.0 (Nardi et al., MASCOTS 2019) on DB4HLS
 
 **Paper.** L. Nardi, D. Koeplinger and K. Olukotun, "Practical Design Space Exploration", MASCOTS 2019.
 
 **Idea of the paper.** Synthesising an HLS design takes minutes to hours, so we cannot try every configuration.
-HyperMapper 2.0 first tries a set of random configurations, then repeatedly
+HyperMapper 2.0 is a model-based (Bayesian-optimisation-style) active-learning framework: a surrogate model of the
+design space decides which configuration to synthesise next. It first tries a set of random configurations, then
+repeatedly
 1. trains a random-forest model per objective (here: latency and LUTs) on everything tried so far,
 2. trains a random-forest *classifier* that predicts whether a configuration will synthesise at all,
 3. throws away the configurations the classifier predicts to fail,
@@ -43,7 +46,7 @@ propose them, and each one still costs an HLS run.
 """)
 
 code(r"""
-import sys, inspect, warnings
+import sys, warnings
 from pathlib import Path
 ROOT = next(p for p in [Path.cwd(), *Path.cwd().parents] if (p / "src" / "dse").exists())
 sys.path.insert(0, str(ROOT / "src"))
@@ -56,6 +59,7 @@ from IPython.display import display, Markdown
 
 from dse.data import load_space, PHASE1_SPACES
 from dse.metrics import SpaceEvaluator
+from dse.oracle import Oracle
 from dse import analysis as A
 
 plt.rcParams.update({"figure.dpi": 110, "font.size": 10})
@@ -91,9 +95,9 @@ the share of true Pareto designs found.
 """)
 
 md(r"""
-## 2. Implementation (`src/dse/hypermapper.py`)
+## 2. HyperMapper 2.0: core code
 
-The search loop below follows the paper's Algorithm 1 line by line:
+The search loop follows the paper's Algorithm 1 line by line (line numbers in the comments):
 
 | Paper | Here |
 |---|---|
@@ -105,12 +109,90 @@ The search loop below follows the paper's Algorithm 1 line by line:
 | at most M samples per iteration, random top-up if fewer (Sec. III-D) | same, M = remaining budget / remaining iterations |
 | 1000 warm-up + 5 iterations of ~100 (Sec. IV-D) | same 2/3 : 1/3 split and 5 iterations, scaled to the 1/2/4% budget |
 
-`hm1` (HyperMapper 1.0) is the identical loop with the classifier switched off.
+`HyperMapper(feasibility=False)` is HyperMapper 1.0: the identical loop with the classifier switched off.
+Regressors are trained on successful syntheses only, because DB4HLS has no objective values for failed ones.
 """)
 
 code(r"""
-from dse import hypermapper
-print(inspect.getsource(hypermapper.HyperMapper.run))
+import numpy as np
+from dataclasses import dataclass
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+
+from dse.metrics import pareto_mask   # non-dominated rows of a (n x 2) objective matrix
+from dse.oracle import Oracle         # "runs HLS": looks a configuration up in DB4HLS and counts it
+
+
+@dataclass
+class HyperMapper:
+    # HyperMapper 2.0 search (Algorithm 1). feasibility=False gives HyperMapper 1.0.
+    feasibility: bool = True
+    warmup_frac: float = 2 / 3
+    iterations: int = 5
+    n_trees: int = 10
+
+    def _regressor(self, seed):
+        return RandomForestRegressor(n_estimators=self.n_trees, max_features=0.5, bootstrap=False,
+                                     min_samples_split=5, random_state=seed)
+
+    def _classifier(self, seed):
+        return RandomForestClassifier(n_estimators=self.n_trees, max_depth=None, max_features=0.75,
+                                      class_weight={True: 0.75, False: 0.25}, random_state=seed)
+
+    def run(self, oracle: Oracle, budget: int, seed: int) -> None:
+        rng = np.random.default_rng(seed)
+        X = oracle.X
+        n_warm = int(round(self.warmup_frac * budget))
+        oracle.evaluate(rng.choice(len(X), size=n_warm, replace=False))   # lines 1-3
+
+        remaining_iters = self.iterations
+        while oracle.n_evals < budget and remaining_iters > 0:
+            M = int(np.ceil((budget - oracle.n_evals) / remaining_iters))   # samples this iteration
+            remaining_iters -= 1
+            hist, Y, feas = oracle.observed()
+            cand = oracle.unevaluated()
+            keep = np.ones(len(cand), dtype=bool)
+            if self.feasibility and feas.any() and (~feas).any():             # line 6/18: classifier filter
+                clf = self._classifier(seed + oracle.n_evals).fit(X[hist], feas)
+                keep = clf.predict(X[cand]).astype(bool)
+            front = cand[:0]
+            if feas.sum() >= 2 and keep.any():                                 # lines 4-5 / 16-17
+                pool = cand[keep]
+                mu = np.column_stack([
+                    self._regressor(seed + oracle.n_evals + j).fit(X[hist[feas]], Y[feas, j]).predict(X[pool])
+                    for j in range(Y.shape[1])
+                ])
+                front = pool[pareto_mask(mu)]                                  # line 7/19: Pareto wall
+            if len(front) > M:
+                picks = rng.choice(front, size=M, replace=False)
+            else:                                                              # epsilon-greedy top-up
+                rest = np.setdiff1d(cand, front)
+                picks = np.concatenate([front, rng.choice(rest, size=M - len(front), replace=False)])
+            oracle.evaluate(picks)
+""")
+
+md(r"""
+**One search, step by step.** Run HyperMapper 2.0 once on `stencil2d` with the 2% budget (251 HLS runs) and look at
+what it found. The check at the end confirms that this notebook's code gives exactly the run stored in
+`results/phase_2/traces/` (same seed, same choices).
+""")
+
+code(r"""
+sp = load_space(331)                      # stencil2d
+oracle = Oracle(sp)
+budget = A.hm_budget(sp.name, "2%")
+HyperMapper().run(oracle, budget, seed=0)
+
+h = np.asarray(oracle.history)
+ev = SpaceEvaluator(sp.Y, sp.feasible)
+n_warm = round(2 / 3 * budget)
+print(f"HLS runs: {len(h)}  (warm-up {n_warm}, active learning {len(h) - n_warm})")
+print(f"failed syntheses: warm-up {(~sp.feasible[h[:n_warm]]).sum()}, active learning {(~sp.feasible[h[n_warm:]]).sum()}")
+for k in (n_warm, budget):
+    r = ev.score(sp.Y[h[:k]])
+    print(f"after {k:3d} runs: ADRS {r['adrs']:.1f}%, true Pareto designs found {r['front_recall']:.0%}")
+stored = A.TRACES / sp.name / "hm__hm2" / "seed00.npz"
+if stored.exists():
+    print("identical to the stored run:", np.array_equal(h, np.load(stored)["history"]))
 """)
 
 md(r"""
@@ -126,22 +208,15 @@ md(r"""
 ## 3. Running the experiments
 
 Every (space, method, budget, seed) run stores the ordered list of configurations it synthesised in
-`results/phase_2/traces/`, and runs that already exist are skipped. A fresh run of everything takes about
-5 minutes on 24 cores. The equivalent command line, from `src/`:
-
-```bash
-python -m dse.runner --methods hm:hm2@1pct hm:hm1@1pct random@1pct phase1:S+R@1pct --budget-frac 0.01 --budget-min 0 --seeds 10
-python -m dse.runner --methods hm:hm2 hm:hm1 random phase1:S+R --budget-frac 0.02 --budget-min 0 --seeds 10
-python -m dse.runner --methods hm:hm2@4pct hm:hm1@4pct random@4pct phase1:S+R@4pct --budget-frac 0.04 --budget-min 0 --seeds 10
-python -m dse.runner --methods random@x8 --budget-frac 0.16 --budget-min 0 --seeds 10
-python -m dse.runner --methods random@x8-4pct --budget-frac 0.32 --budget-min 0 --seeds 10
-```
-
-(The `@...` suffix only labels the budget; 10 seeds per method and budget.)
+`results/phase_2/traces/`, and runs that already exist are skipped. The grid is 3 spaces x 3 budgets (1%, 2%, 4%)
+x 10 seeds for HyperMapper 2.0, HyperMapper 1.0, random search and the Phase 1 model, plus random search with 8x the
+budget. HyperMapper runs here with the class above (about a second per run); the baselines run in parallel from
+`src/dse/runner.py`. A fresh run of everything takes about 5 to 15 minutes depending on the number of cores.
 """)
 
 code(r"""
-A.hm_run_all(workers=24)
+import os
+A.hm_run_all(HyperMapper, workers=max(1, (os.cpu_count() or 2) - 1))
 df = A.hm_curves()          # metric curves of every run; pass refresh=True after new runs (takes ~7 minutes)
 print(f"{df.groupby(['space', 'method', 'seed']).ngroups} runs loaded")
 """)
