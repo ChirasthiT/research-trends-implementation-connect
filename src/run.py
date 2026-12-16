@@ -1,9 +1,9 @@
 """
 Runs the LLM4DSE reproduction on DB4HLS and writes runs, tables, plots and LLM transcripts.
 
-    python run.py --provider mock                    # test everything (no LLM, ~10 s)
-    python run.py --provider groq --model openai/gpt-oss-120b ...   # free tier (set GROQ_API_KEY)
-    python run.py --provider ollama                  # local, free
+    python src/run.py --provider mock                    # test everything (no LLM, ~10 s)
+    python src/run.py --provider gemini --model gemini-3.5-flash ...   # free tier (set GEMINI_API_KEY)
+    python src/run.py --provider ollama                  # local, free
 
 Methods (--methods, comma-separated):
     llm_best          LLM4DSE with the paper's best prompt (PEODSE)           [main result]
@@ -46,7 +46,7 @@ from llm4dse import PROMPT_VERSIONS, TEMPERATURE_POLICIES, run_llm4dse
 from llm_client import LLM, ApiStop
 from sa_aco_baselines import ACO_MAX_STALLED_ITERATIONS, ACO_PARAMS, SA_PARAMS, aco, sa
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repo root (this file is in src/)
 SEMANTICS_VERSION = 2   # bump when evaluation semantics change (2 = BudgetedSpace, SHA-256 mock seeds)
 METHODS = {  # name: (label, uses the real LLM?)
     "llm_best":    ("MPM-LLM4DSE, best prompt (PEODSE)", True),

@@ -5,8 +5,8 @@ Why: the official DB4HLS release is a MySQL dump. SQLite ships with Python, so
 after this one-time step nobody on the team needs to install MySQL.
 
 Usage:
-    python db4hls_convert.py path/to/db4hls.sql            # -> data/db4hls.sqlite
-    python db4hls_convert.py path/to/DB4HLS.zip            # zip also works
+    python src/db4hls_convert.py path/to/db4hls.sql            # -> data/db4hls.sqlite
+    python src/db4hls_convert.py path/to/DB4HLS.zip            # zip also works
 
 Source data: DB4HLS, Ferretti et al., IEEE Embedded Systems Letters 2021,
 https://www.db4hls.inf.usi.ch/
@@ -19,7 +19,7 @@ import sqlite3
 import sys
 import zipfile
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repo root (this file is in src/)
 OUT = os.path.join(HERE, "data", "db4hls.sqlite")
 
 

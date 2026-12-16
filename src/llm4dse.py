@@ -52,9 +52,8 @@ def llm_process(llm, fitness, current_population, pragmas_possible_value, result
 # [OFFICIAL prompt.py: PromptExplorer.res_to_config] read <start>{...}<end> lines
 # ---------------------------------------------------------------------------
 def res_to_config(res):
-    # [FIX] gpt-oss sometimes closes a design with "</end>" instead of "<end>" (63 of 1556 designs in
-    # the saved Groq replies). The official parser drops those lines, so a correct design was thrown
-    # away. The slash is accepted as the same end marker; nothing else about the format is relaxed.
+    # [FIX] LLMs sometimes close a design with "</end>" instead of "<end>". The official parser
+    # drops those lines, so a correct design was thrown away. The slash is accepted as the same end marker; nothing else about the format is relaxed.
     res = res.replace('</end>', '<end>').split('\n')
     res = [i for i in res if i.find('<start>') != -1 and i.find('<end>') != -1]
     configs, unreadable = [], 0

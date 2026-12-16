@@ -6,7 +6,6 @@ same two messages (system = official prompt, user = official template) go throug
 `openai` client, which works with any OpenAI-compatible provider:
 
     --provider ollama      local, free, offline     (install Ollama, then: ollama pull qwen2.5:7b)
-    --provider groq        free tier, fast          (GROQ_API_KEY)
     --provider gemini      free tier                (GEMINI_API_KEY)
     --provider cerebras    free tier                (CEREBRAS_API_KEY)
     --provider openrouter  free models              (OPENROUTER_API_KEY)
@@ -25,12 +24,11 @@ import random
 import re
 import time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repo root (this file is in src/)
 CACHE_DIR = os.path.join(HERE, "cache")
 
 PROVIDERS = {  # base URL, environment variable with the key, default model
     "ollama":     ("http://localhost:11434/v1", None, "qwen2.5:7b"),
-    "groq":       ("https://api.groq.com/openai/v1", "GROQ_API_KEY", "llama-3.3-70b-versatile"),
     "gemini":     ("https://generativelanguage.googleapis.com/v1beta/openai/", "GEMINI_API_KEY", "gemini-2.5-flash"),
     "cerebras":   ("https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", "llama-3.3-70b"),
     "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "meta-llama/llama-3.3-70b-instruct:free"),
@@ -134,7 +132,7 @@ class LLM:
 def quota_kind(text):
     """[NEW INFRASTRUCTURE] Read a provider's 429 text: is it a daily or a per-minute quota, and
     how long does the provider ask us to wait? Gemini names the quota (e.g. "...PerDay..." or
-    "...PerMinute...") and says "Please retry in 23.4s"; Groq says "try again in 1m2.5s"."""
+    "...PerMinute...") and says "Please retry in 23.4s"; other providers say "try again in 1m2.5s"."""
     if "429" not in text and "rate" not in text.lower() and "quota" not in text.lower():
         return "other", 0.0
     m = re.search(r"retry in ([\d.]+)\s*s", text, re.I) or re.search(r"retryDelay'?: '?(\d+)s", text)

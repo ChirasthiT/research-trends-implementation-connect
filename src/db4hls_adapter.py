@@ -8,8 +8,8 @@ It replaces two things in the official code:
     -> DesignSpace.evaluate()  (exact DB4HLS lookup: real latency / LUTs / valid)
 
 Tied knobs: DB4HLS links some directives together (the '@A' marks in its design-space
-descriptors), e.g. in md_kernel the arrays force_x, force_y and force_z must always use the
-same partition factor. A design that sets them differently does not exist in DB4HLS. So
+descriptors), e.g. in viterbi the loops L_timestep and L_backtrack must always use the
+same unroll factor. A design that sets them differently does not exist in DB4HLS. So
 knobs that always move together are merged into ONE entry, and every combination of the
 entries is a real DB4HLS design (checked for all 44 spaces).
 """
@@ -117,7 +117,7 @@ class DesignSpace:
 
 
 if __name__ == "__main__":
-    for k in ["md_kernel_knn_md", "bbgemm_blocked_gemm", "stencil3d_stencil3d_stencil"]:
+    for k in ["stencil3d_stencil3d_stencil", "viterbi_viterbi_viterbi", "stencil2d"]:
         ds = DesignSpace(k)
         print(f"\n{k}: {len(ds.table)} designs, true Pareto front = {len(ds.true_front)} designs")
         for name, vals in ds.pragmas_possible_value.items():

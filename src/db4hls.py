@@ -28,7 +28,7 @@ import sqlite3
 import numpy as np
 import pandas as pd
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repo root (this file is in src/)
 SQLITE = os.path.join(HERE, "data", "db4hls.sqlite")
 MACHSUITE = os.path.join(HERE, "data", "machsuite")
 
